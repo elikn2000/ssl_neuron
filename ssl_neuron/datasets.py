@@ -54,7 +54,7 @@ class GraphDataset(Dataset):
                 # Subsample graphs for faster processing during training.
                 neighbors, not_deleted = subsample_graph(neighbors=neighbors, 
                                                          not_deleted=set(range(len(neighbors))), 
-                                                         keep_nodes=1000, 
+                                                         keep_nodes=1000,
                                                          protected=[soma_id])
                 # Remap neighbor indices to 0..999.
                 neighbors, subsampled2new = remap_neighbors(neighbors)
@@ -80,10 +80,10 @@ class GraphDataset(Dataset):
                 count += 1
 
         self.num_samples = len(self.cells)
-        self.mean=np.zeros((self.__len__(),3))
+        self.mean=np.zeros(3)
         self.std=1
         if normalize:
-            self.mean, self.std=self.mean_std()
+            self.mean, self.std=self.global_mean_std()
             
     def __len__(self):
         return self.num_samples
@@ -113,7 +113,6 @@ class GraphDataset(Dataset):
 
         # Compute new adjacency matrix.
         adj_matrix = neighbors_to_adjacency_torch(neighbors2, not_deleted)
-        
         assert adj_matrix.shape == (self.n_nodes, self.n_nodes), '{} {}'.format(adj_matrix.shape)
         
         return neighbors2, adj_matrix, not_deleted
@@ -156,7 +155,7 @@ class GraphDataset(Dataset):
     
     def __getsingleitem__(self, index): 
         cell = self.cells[index]
-        return (cell['features']-np.expand_dims(self.mean[index],axis=0))/self.std, cell['neighbors']
+        return (cell['features']-np.expand_dims(self.mean,axis=0))/self.std, cell['neighbors']
     
     
     def __getitem__(self, index): 
@@ -166,39 +165,52 @@ class GraphDataset(Dataset):
         features1, adj_matrix1 = self._augment(cell)
         features2, adj_matrix2 = self._augment(cell)
 
-        return (features1-np.expand_dims(self.mean[index],axis=0))/self.std, (features2-np.expand_dims(self.mean[index],axis=0))/self.std, adj_matrix1, adj_matrix2
+        return (features1-np.expand_dims(self.mean,axis=0))/self.std, (features2-np.expand_dims(self.mean,axis=0))/self.std, adj_matrix1, adj_matrix2
     
-    def mean_std(self):
-        # mean = np.zeros(3)
-        # sum_sq = np.zeros(3)
-        # total_num_nodes = 0
-
-        # for i in range(len(self)):
-        #     feat = self.__getsingleitem__(i)[0]
-
-        #     mean += np.sum(feat,axis=0)
-        #     sum_sq +=np.sum(feat ** 2, axis=0)
-        #     total_num_nodes += feat.shape[0]
-
-        # mean /= total_num_nodes
-
-        # var = np.sum(sum_sq / total_num_nodes - mean ** 2)/3
-        # std = np.sqrt(var)
-        mean=np.zeros((self.__len__(),3))
-        var = 0
+    def global_mean_std(self):
+        mean = np.zeros(3)
+        sum_sq = np.zeros(3)
         total_num_nodes = 0
-        for i in range(self.__len__()):
+
+        for i in range(len(self)):
             feat = self.__getsingleitem__(i)[0]
-            num_nodes=feat.shape[0]
-            mean[i] = np.sum(feat,axis=0)/num_nodes
-            var +=np.sum(feat ** 2)-num_nodes*np.sum(mean[i]**2)
-            total_num_nodes += num_nodes
-        return mean, np.sqrt(var/total_num_nodes)
+
+            mean += np.sum(feat,axis=0)
+            sum_sq +=np.sum(feat ** 2, axis=0)
+            total_num_nodes += feat.shape[0]
+
+        mean /= total_num_nodes
+
+        var = np.sum(sum_sq / total_num_nodes - mean ** 2)/3
+        std = np.sqrt(var)
+        # mean=np.zeros((self.__len__(),3))
+        # var = 0
+        # total_num_nodes = 0
+        # for i in range(self.__len__()):
+        #     feat = self.__getsingleitem__(i)[0]
+        #     num_nodes=feat.shape[0]
+        #     mean[i] = np.sum(feat,axis=0)/num_nodes
+        #     var +=np.sum(feat ** 2)-num_nodes*np.sum(mean[i]**2)
+        #     total_num_nodes += num_nodes
+        return mean, std
+    def mean_std(self):
+        mean = np.zeros((len(self),3))
+        sum_sq = np.zeros(len(self))
+
+        for i in range(len(self)):
+            feat = self.__getsingleitem__(i)[0]
+
+            mean[i] = np.sum(feat,axis=0)/feat.shape[0]
+            sum_sq[i] =np.sum(feat ** 2)/feat.shape[0]
+        var=np.mean(sum_sq-np.sum(mean,axis=1))
+        std = np.sqrt(var)
+        
+        return mean, std
 
 def build_dataloader(config, use_cuda=torch.cuda.is_available(), test=False):
     if test:
-        max_train_samples=100
-        max_val_samples=10
+        max_train_samples=256
+        max_val_samples=64
     else:
         max_train_samples=None
         max_val_samples=None
@@ -221,4 +233,3 @@ def build_dataloader(config, use_cuda=torch.cuda.is_available(), test=False):
             **kwargs)
 
     return train_loader, val_loader
-

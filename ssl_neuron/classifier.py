@@ -20,7 +20,7 @@ _MARA_PKL = "/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/classification/
 _COREG_CSV = "/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/classification/coregistration_v654.csv"
 _CELL_TYPE_PKL = "/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/classification/aibs_metamodel_mtypes_v661_v2_matver_v889.pkl"
 
-def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device=torch.device("cuda:0" if torch.cuda.is_available() else "cpu"), method="MLP", num_hidden=0, dim_hidden=128, embedding="vector_embedding", to_wandb=True, save_embedding_label=True, save_model=True, save_confusion_matrix=True , loc_embedding=None, k=-1):
+def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device=torch.device("cuda:0" if torch.cuda.is_available() else "cpu"), method="MLP", num_hidden=0, dim_hidden=128, embedding="vector_embedding", to_wandb=True, save_embedding_label=True, save_model=True, save_confusion_matrix=True , loc_embedding=0, k=-1, name_appendix=None):
     """Evaluate cell-type classification from model embeddings.
 
     Reuses already-loaded datasets (just switches them to inference mode temporarily)
@@ -53,7 +53,7 @@ def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device
                
                 # compute positional encoding
                 l1 = compute_eig_lapl_torch_batch(a1)
-                vector_embedding, projection = model.student_encoder(f1, a1, l1, loc_embedding) 
+                vector_embedding, projection = model.student_encoder(f1, a1, l1, loc_embedding)
                 # embedding has shape (batch_size, embedding_dim); extend list with
                 # per-sample embeddings so lengths match `0ds.cell_ids` later.
                 if embedding == "vector_embedding":
@@ -93,14 +93,20 @@ def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device
     logging.info(f"Cell-type eval: {len(df)} neurons with embeddings + labels "
                  f"({(df['gmae_split']=='train').sum()} gmae-train, {(df['gmae_split']=='val').sum()} gmae-val)")
 
-    X = np.stack(df["emb"].values)
-    y = df["cell_type"].values
-    x_train, x_test, y_train, y_test = train_test_split(X, y, test_size=0.1, random_state=42)
-    total_types=np.unique(y)
+    train_df = df[df["gmae_split"] == "train"]
+    test_df = df[df["gmae_split"] == "val"]
+    if train_df.empty or test_df.empty:
+        raise ValueError("Both train_dataset and val_dataset must contain labeled embeddings")
+
+    x_train = np.stack(train_df["emb"].values)
+    y_train = train_df["cell_type"].values
+    x_test = np.stack(test_df["emb"].values)
+    y_test = test_df["cell_type"].values
+    total_types = np.unique(df["cell_type"].values)
     np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/total_cell_types_{}_{}.npy", total_types)
     
     num_total_types=len(total_types)
-    embedding_dim=X.shape[1]
+    embedding_dim=x_train.shape[1]
     
     if method == "MLP":
         # multi_class='multinomial' uses the cross-entropy loss (softmax)
@@ -144,67 +150,70 @@ def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device
                 "eval/acc": MLP_acc, "eval/bal_acc": MLP_bal,
             })
         if save_confusion_matrix:
-            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}.npy".format(name, method), np.array(confusion_matrix(y_test, MLP.predict(x_test), labels=total_types.tolist())))
+            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}{}.npy".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), np.array(confusion_matrix(y_test, MLP.predict(x_test), labels=total_types.tolist())))
         if save_embedding_label:
             if embedding== "vector_embedding":
-                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}_{}.npz".format(name, method, loc_embedding), embeddings=x_test, true_labels=y_test, predicted_labels=MLP.predict(x_test))
+                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=MLP.predict(x_test))
             if embedding == "projection":
-                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}_projection.npz".format(name, method), embeddings=x_test, true_labels=y_test, predicted_labels=MLP.predict(x_test))
+                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=MLP.predict(x_test))
         if save_model:
             with open("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/ckpts/Classifier/{}_{}.pkl".format(name, method), "wb") as f:
                 pickle.dump(MLP, f)
+        return MLP_bal
     elif method == "MLR":
             # multi_class='multinomial' uses the cross-entropy loss (softmax)
-                    # solver='lbfgs' is the default and supports multinomial regression
-                    MLR = LogisticRegression(multi_class='multinomial', solver='lbfgs')
-            
-                    # Training
-                    MLR.fit(X=x_train,y=y_train)
-            
-                    # Predictions
-                    MLR_acc = accuracy_score(y_test, MLR.predict(x_test))
-                    MLR_bal = balanced_accuracy_score(y_test, MLR.predict(x_test))
-                    logging.info(f"MLPCV      | acc={MLR_acc:.4f}  bal_acc={MLR_bal:.4f}")
-                    logging.info(f"GraphDINO ref| acc=0.4411  bal_acc=0.3413")
-                    # Overfitting check: fit Ridge on gmae-train neurons, test on gmae-val neurons
-                    df_tr = df[df["gmae_split"] == "train"].reset_index(drop=True)
-                    df_vl = df[df["gmae_split"] == "val"].reset_index(drop=True)
-                    if len(df_tr) > 10 and len(df_vl) > 10:
-                        X_tr = np.stack(df_tr["emb"].values)
-                        y_tr = df_tr["cell_type"].values
-                        X_vl = np.stack(df_vl["emb"].values)
-                        y_vl = df_vl["cell_type"].values
-                        MLR_overfit = LogisticRegression(multi_class='multinomial', solver='lbfgs')
-                        MLR_overfit.fit(X_tr, y_tr)
-                        MLR_overfit_train_acc = accuracy_score(y_tr, MLR_overfit.predict(X_tr))
-                        MLR_overfit_train_bal = balanced_accuracy_score(y_tr, MLR_overfit.predict(X_tr))
-                        MLR_overfit_val_acc = accuracy_score(y_vl, MLR_overfit.predict(X_vl))
-                        MLR_overfit_val_bal = balanced_accuracy_score(y_vl, MLR_overfit.predict(X_vl))
-                        logging.info(f"Overfit check (MLR fit on gmae-train, eval on gmae-val):")
-                        logging.info(f"  gmae-train acc={MLR_overfit_train_acc:.4f}  bal_acc={MLR_overfit_train_bal:.4f} (n={len(df_tr)})")
-                        logging.info(f"  gmae-val   acc={MLR_overfit_val_acc:.4f}  bal_acc={MLR_overfit_val_bal:.4f} (n={len(df_vl)})")
-                        if to_wandb:
-                            wandb.log({
-                                "eval/overfit_train_acc": MLR_overfit_train_acc,
-                                "eval/overfit_train_bal": MLR_overfit_train_bal,
-                                "eval/overfit_val_acc": MLR_overfit_val_acc,
-                                "eval/overfit_val_bal": MLR_overfit_val_bal,
-                            })
-                    if to_wandb:
-                        wandb.log({
-                            "eval/acc": MLR_acc, "eval/bal_acc": MLR_bal,
-                        })
-                    if save_confusion_matrix:
-                        np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}.npy".format(name, method), np.array(confusion_matrix(y_test, MLR.predict(x_test), labels=total_types.tolist())))
-                    if save_embedding_label:
-                        if embedding== "vector_embedding":
-                            np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}_{}.npz".format(name, method, loc_embedding), embeddings=x_test, true_labels=y_test, predicted_labels=MLR.predict(x_test))
-                        if embedding == "projection":
-                            np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}_projection.npz".format(name, method), embeddings=x_test, true_labels=y_test, predicted_labels=MLR.predict(x_test))
-                    if save_model:
-                        with open("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/ckpts/Classifier/{}_{}.pkl".format(name, method), "wb") as f:
-                            pickle.dump(MLR, f)
-                    
+        # solver='lbfgs' is the default and supports multinomial regression
+        MLR = LogisticRegression(multi_class='multinomial', solver='lbfgs')
+
+        # Training
+        MLR.fit(X=x_train,y=y_train)
+
+        # Predictions
+        MLR_acc = accuracy_score(y_test, MLR.predict(x_test))
+        MLR_bal = balanced_accuracy_score(y_test, MLR.predict(x_test))
+        logging.info(f"MLPCV      | acc={MLR_acc:.4f}  bal_acc={MLR_bal:.4f}")
+        logging.info(f"GraphDINO ref| acc=0.4411  bal_acc=0.3413")
+        # Overfitting check: fit Ridge on gmae-train neurons, test on gmae-val neurons
+        df_tr = df[df["gmae_split"] == "train"].reset_index(drop=True)
+        df_vl = df[df["gmae_split"] == "val"].reset_index(drop=True)
+        if len(df_tr) > 10 and len(df_vl) > 10:
+            X_tr = np.stack(df_tr["emb"].values)
+            y_tr = df_tr["cell_type"].values
+            X_vl = np.stack(df_vl["emb"].values)
+            y_vl = df_vl["cell_type"].values
+            MLR_overfit = LogisticRegression(multi_class='multinomial', solver='lbfgs')
+            MLR_overfit.fit(X_tr, y_tr)
+            MLR_overfit_train_acc = accuracy_score(y_tr, MLR_overfit.predict(X_tr))
+            MLR_overfit_train_bal = balanced_accuracy_score(y_tr, MLR_overfit.predict(X_tr))
+            MLR_overfit_val_acc = accuracy_score(y_vl, MLR_overfit.predict(X_vl))
+            MLR_overfit_val_bal = balanced_accuracy_score(y_vl, MLR_overfit.predict(X_vl))
+            logging.info(f"Overfit check (MLR fit on gmae-train, eval on gmae-val):")
+            logging.info(f"  gmae-train acc={MLR_overfit_train_acc:.4f}  bal_acc={MLR_overfit_train_bal:.4f} (n={len(df_tr)})")
+            logging.info(f"  gmae-val   acc={MLR_overfit_val_acc:.4f}  bal_acc={MLR_overfit_val_bal:.4f} (n={len(df_vl)})")
+            if to_wandb:
+                wandb.log({
+                    "eval/overfit_train_acc": MLR_overfit_train_acc,
+                    "eval/overfit_train_bal": MLR_overfit_train_bal,
+                    "eval/overfit_val_acc": MLR_overfit_val_acc,
+                    "eval/overfit_val_bal": MLR_overfit_val_bal,
+                })
+        if to_wandb:
+            wandb.log({
+                "eval/acc": MLR_acc, "eval/bal_acc": MLR_bal,
+            })
+        print(len(y_test), len(y_train))
+        if save_confusion_matrix:
+            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}{}.npy".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), np.array(confusion_matrix(y_test, MLR.predict(x_test), labels=total_types.tolist())))
+        if save_embedding_label:
+            if embedding== "vector_embedding":
+                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=MLR.predict(x_test))
+            if embedding == "projection":
+                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=MLR.predict(x_test))
+        if save_model:
+            with open("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/ckpts/Classifier/{}_{}.pkl".format(name, method), "wb") as f:
+                pickle.dump(MLR, f)
+
+        return MLR_bal
 
     elif method == "Hyperbolic_MLP":
         HYP_MLP = PV_MLP_Classifier(k=k,classes=total_types, in_features=embedding_dim, num_hidden=num_hidden, dim_hidden=dim_hidden)
@@ -246,17 +255,17 @@ def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device
                 "eval/acc": HYP_MLP_acc, "eval/bal_acc": HYP_MLP_bal,
             })
         if save_confusion_matrix:
-            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}.npy".format(name, method),np.array(confusion_matrix(y_test, HYP_MLP.predict(x_test), labels=total_types.tolist())))
+            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}{}.npy".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""),np.array(confusion_matrix(y_test, HYP_MLP.predict(x_test), labels=total_types.tolist())))
         if save_embedding_label:
             if embedding== "projection":
-                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}_projection.npz".format(name, method), embeddings=x_test, true_labels=y_test, predicted_labels=HYP_MLP.predict(x_test))
+                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=HYP_MLP.predict(x_test))
             if embedding== "vector_embedding":
-                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}_{}.npz".format(name, method, loc_embedding), embeddings=x_test, true_labels=y_test, predicted_labels=HYP_MLP.predict(x_test))
+                np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=HYP_MLP.predict(x_test))
         if save_model:
             PATH ="/user/elias.knack/u27510/ssl_neuron/ssl_neuron/ckpts/Classifier/{}_{}.pt".format(name, method)
             torch.save(HYP_MLP.state_dict(), PATH)
        
-    
+        return HYP_MLP_bal
 
     elif method == "ridge":
         clf_ridge = RidgeClassifierCV(alphas=[0.01, 0.1, 1.0, 10.0, 100.0, 1000.0])
@@ -298,18 +307,19 @@ def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device
                 "eval/acc": ridge_acc, "eval/bal_acc": ridge_bal,
             })
         if save_confusion_matrix:
-            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}.npy".format(name, method), np.array(confusion_matrix(y_test, clf_ridge.predict(x_test), labels=total_types.tolist())))
+            np.save("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/confusion_matrices/confusion_matrix_{}_{}{}.npy".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), np.array(confusion_matrix(y_test, clf_ridge.predict(x_test), labels=total_types.tolist())))
         if save_embedding_label:
-            np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}.npz".format(name, method), embeddings=x_test, true_labels=y_test, predicted_labels=clf_ridge.predict(x_test))
+            np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}{}.npz".format(name, method, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test, predicted_labels=clf_ridge.predict(x_test))
         if save_model:
             with open("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/ckpts/Classifier/{}_{}.pkl".format(name, method), "wb") as f:
                 pickle.dump(clf_ridge, f)
 
-
+        return ridge_bal
             
     elif method=='only_true_labels':
         
-        np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/embeddings_labels_{}_{}.npz".format(name), embeddings=x_test, true_labels=y_test)
+        np.savez("/user/elias.knack/u27510/ssl_neuron/ssl_neuron/data/embeddings_with_labels/{}_{}.npz".format(name, ("_"+name_appendix) if name_appendix is not None else ""), embeddings=x_test, true_labels=y_test)
+        return 0
     else:
         print('no method selected')
 

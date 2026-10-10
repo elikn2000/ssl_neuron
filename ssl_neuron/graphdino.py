@@ -69,7 +69,7 @@ class GraphAttention(nn.Module):
         attn = self.fused_mul_add(gamma[:, :, :, 0:1], attn, gamma[:, :, :, 1:2], adj)
         
         attn = attn.softmax(dim=-1)
-
+        
         x = (attn @ value).transpose(1, 2).reshape(B, N, -1) # (batch_size x num_nodes x (num_heads * dim))
         return self.proj(x)
 class HyperbolicGraphAttention(nn.Module):
@@ -137,10 +137,19 @@ class HyperbolicGraphAttention(nn.Module):
         query, key, value = qkv.unbind(dim=3) # (batch x num_heads x num_nodes x dim)
         if self.attention_scores == "squaredist":
             attn = -self.manifold.dist(query, key)**2 * self.scale # (batch x num_heads x num_nodes x num_nodes)
+
         elif self.attention_scores == "Lorentzian_product":
-            attn = -self.manifold.Lorentz_prod(query, key) * self.scale # (batch x num_heads x num_nodes x num_nodes)
+            attn = -(1+self.k*self.manifold.Lorentz_prod(query, key)) * self.scale/self.k # (batch x num_heads x num_nodes x num_nodes)
+        elif self.attention_scores == "standard":
+            attn = (query @ key.transpose(-2, -1)) * self.scale # (batch x num_heads x num_nodes x num_nodes)
+        elif self.attention_scores == "origin_transport":
+            attn = (self.manifold.logmap0(query) @ (self.manifold.logmap0(key).transpose(-1,-2))) * self.scale # (batch x num_heads x num_nodes x num_nodes)
+
+        elif self.attention_scores == "polarization":
+            attn =(self.manifold.dist(query, torch.zeros(B, self.num_heads, N, self.dim,  device=query.device))**2+self.manifold.dist(key, torch.zeros(B, self.num_heads, N, self.dim,  device=key.device))**2- self.manifold.dist(query, key)**2)*self.scale
+
         else:
-            raise ValueError(f"Unsupported attention_scores '{self.attention_scores}'. Valid options are: ['squaredist', 'Lorentzian_product']")
+            raise ValueError(f"Unsupported attention_scores '{self.attention_scores}'. Valid options are: ['squaredist', 'Lorentzian_product', 'origin_transport', 'polarization']")
         # Predict trade-off weight per node
         gamma = self.predict_gamma(x)[:, None].repeat(1, self.num_heads, 1, 1)
         if self.use_exp:
@@ -154,6 +163,8 @@ class HyperbolicGraphAttention(nn.Module):
         attn = self.fused_mul_add(gamma[:, :, :, 0:1], attn, gamma[:, :, :, 1:2], adj)
         
         attn = attn.softmax(dim=-1)
+
+        
         if self.value_aggregation == "standard":
             x= (attn @ value).transpose(1, 2).reshape(B, N, -1) # (batch_size x num_nodes x (num_heads * dim))
         elif self.value_aggregation == "Lorentzian_centroid":
@@ -243,7 +254,7 @@ class HyperbolicAttentionBlock(nn.Module):
                  hyperbolic_linear: str = 'gyro',
                  attention_scores: str = 'squaredist',
                  value_aggregation: str = 'standard',
-                 batch_norm: bool = False,
+                 norm: str = "layer",
                  n_nodes: int =1000,
                  rescon: str = 'weighted_geodesic_midpoint'
                  ) -> nn.Module:
@@ -259,7 +270,7 @@ class HyperbolicAttentionBlock(nn.Module):
         elif self.rescon =='weighted_gyroaddition':
             self.res_scale_att = nn.Parameter(torch.tensor(1.0))
             self.res_scale_mlp = nn.Parameter(torch.tensor(1.0))
-            self.delta = nn.Parameter(torch.tensor(float(1.0)))
+            self.delta = nn.Parameter(torch.tensor(float(0.75)))
         elif self.rescon =='geodesic_midpoint':
             self.res_scale_att = 0.0
             self.res_scale_mlp = 0.0
@@ -267,7 +278,7 @@ class HyperbolicAttentionBlock(nn.Module):
         elif self.rescon == 'gyroaddition':
             self.res_scale_att = 1.0
             self.res_scale_mlp = 1.0
-            self.delta = 1.0
+            self.delta = 0.5
         elif self.rescon == 'weighted_standard':
             self.res_scale_att=nn.Parameter(torch.tensor(1.0))
             self.res_scale_mlp=nn.Parameter(torch.tensor(1.0))
@@ -278,12 +289,15 @@ class HyperbolicAttentionBlock(nn.Module):
             self.delta=1.0
         else: 
             raise ValueError(f"Unsupported residual connection method '{self.rescon}'. Valid options are: ['weighted_geodesic_midpoint', 'weighted_gyroaddition', 'weighted_standard', 'geodesic_midpoint', 'gyroaddition', 'standard']")
-        if batch_norm:
-            self.norm1 = PVBatchNormTrafo(k=k, N=201, dim=dim)
-            self.norm2= PVBatchNormTrafo(k=k, N=201, dim=dim)
-        else:
+        if norm == "batch":
+            self.norm1 = PVBatchNormTrafo(k=k, N=201, dim=dim, normalize_variance=True)
+            self.norm2= PVBatchNormTrafo(k=k, N=201, dim=dim, normalize_variance=True)
+        elif norm == "layer":
             self.norm1 = PV_layer_norm(k=k, dimension=dim)
             self.norm2 = PV_layer_norm(k=k, dimension=dim)
+        else:
+            self.norm1=nn.Identity()
+            self.norm2=nn.Identity()
         self.mlp = Hyp_MLP(dim=dim, hidden_dim=dim * mlp_ratio, k=k, hyperbolic_linear=hyperbolic_linear)
         self.attn = HyperbolicGraphAttention(k=k, dim=dim, num_heads=num_heads, bias=bias, use_exp=use_exp, hyperbolic_linear=hyperbolic_linear, attention_scores=attention_scores, value_aggregation=value_aggregation)
         
@@ -300,14 +314,20 @@ class HyperbolicAttentionBlock(nn.Module):
             x=self.manifold.gyro_scalar_mul(self.delta, x)
         elif (self.rescon == 'weighted_gyroaddition' or self.rescon=='gyroaddition'):
             residual= x
+
             x=self.norm1(x)
+            
             x=self.manifold.gyro_add(residual,self.manifold.gyro_scalar_mul(self.res_scale_att, self.attn(x, a)) )
+               
             x=self.manifold.gyro_scalar_mul(self.delta, x)
+            
             residual=x
             x=self.norm2(x)
-
+            
             x=self.manifold.gyro_add(residual, self.manifold.gyro_scalar_mul(self.res_scale_mlp,self.mlp(x)))
+            
             x=self.manifold.gyro_scalar_mul(self.delta, x)
+    
         elif (self.rescon=='weighted_standard' or self.rescon== 'standard'):
             residual=x
             x= self.norm1(x)
@@ -337,7 +357,7 @@ class GraphTransformer(nn.Module):
                  hyperbolic_pos = False,
                  hyperbolic_Projection: bool = False,
                  hyperbolic_linear: str = 'planes',
-                 batch_norm: bool = False,
+                 norm: str = "layer",
                  attention_scores: str = 'squaredist',
                  rescon: str = 'weighted_geodesic_midpoint',
                  value_aggregation: str = 'standard',
@@ -357,21 +377,27 @@ class GraphTransformer(nn.Module):
         self.k=k
         self.blocks = nn.Sequential(*[
             AttentionBlock( dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio, use_exp=use_exp, rescon=rescon)
-            for i in range(euc_depth)], *[HyperbolicAttentionBlock(k=self.k, dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio, use_exp=use_exp, hyperbolic_linear=hyperbolic_linear, attention_scores=attention_scores, value_aggregation=value_aggregation, rescon=rescon, batch_norm=batch_norm)
+            for i in range(euc_depth)], *[HyperbolicAttentionBlock(k=self.k, dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio, use_exp=use_exp, hyperbolic_linear=hyperbolic_linear, attention_scores=attention_scores, value_aggregation=value_aggregation, rescon=rescon, norm=norm)
             for i in range(hyp_depth)])
 
 
         if hyp_depth>0:
-            if batch_norm:
+            if norm == "batch":
                 self.mlp_head = nn.Sequential(
-                                PVBatchNorm(k=self.k,dim=dim),
+                                PVBatchNorm(k=self.k,dim=dim, normalize_variance=True),
                                 self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
                                 )
+            elif norm == "layer":
+                # self.mlp_head = nn.Sequential(
+                #  PV_layer_norm(k=self.k, dimension=dim),
+                # self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
+                # )
+                self.mlp_head=self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True, act='None' )        
             else:
                 self.mlp_head = nn.Sequential(
-                PV_layer_norm(k=self.k, dimension=dim),
-                self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
-                )
+                                nn.Identity(),
+                                self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
+                                )
         else:
             self.mlp_head = nn.Sequential(
                 nn.LayerNorm(dim),
@@ -385,11 +411,13 @@ class GraphTransformer(nn.Module):
                 projector_layers.append(self.hyperbolic_linear(in_features=dim,  out_features=proj_dim, k=self.k, use_bias=True, act='gelu'))
                 for _ in range(num_proj_layers-1):
                     projector_layers.append(self.hyperbolic_linear(in_features=proj_dim,  out_features=proj_dim, k=self.k, use_bias=True, act='gelu'))
-            if batch_norm:
-                projector_layers.append(PVBatchNorm(k=self.k,dim=proj_dim))
-            else:
+            if norm == "batch":
+                projector_layers.append(PVBatchNorm(k=self.k,dim=proj_dim, normalize_variance=True))
+            elif norm == "layer":
                 projector_layers.append(PV_layer_norm(k=self.k, dimension=proj_dim))
-            
+            else: 
+                projector_layers.append(nn.Identity())
+
             if loss_function == 'cross_entropy':
                 projector_layers.append(self.hyperbolic_classifier(in_features=proj_dim,  num_classes=num_classes, k=self.k))
             if loss_function == 'cross_entropy_contrastive':
@@ -438,6 +466,7 @@ class GraphTransformer(nn.Module):
 
         if self.hyperbolic_pos:
             # Compute initial node embedding.
+
             x=self.manifold.expmap0(self.scale * node_feat)
             x = self.to_node_embedding(x)
             
@@ -458,7 +487,7 @@ class GraphTransformer(nn.Module):
             adj_cls[:, 0, 0] = 1.
             adj_cls[:, 1:, 1:] = adj
 
-            x=self.manifold.gyro_add(self.manifold.gyro_scalar_mul(self.feat_weight, x), self.manifold.gyro_scalar_mul(self.pos_weight,pos_embedding))            
+            x=self.manifold.gyro_add(self.manifold.gyro_scalar_mul(self.feat_weight, x), self.manifold.gyro_scalar_mul(self.pos_weight,pos_embedding))    
         else:
             # Compute initial node embedding.
             x = self.to_node_embedding(node_feat)
@@ -471,6 +500,7 @@ class GraphTransformer(nn.Module):
             pos_embedding = torch.cat((cls_pos_enc, pos_embedding_token), dim=1)
 
             cls_tokens = self.cls_token.repeat(B, 1, 1)
+            
             x = torch.cat((cls_tokens, x), dim=1)
             
             # Add classification token entry to adjanceny matrix. 
@@ -485,8 +515,9 @@ class GraphTransformer(nn.Module):
 
         for block in self.blocks:
             x = block(x, adj_cls)
+            
         x = x[:, 0]
-      
+        
         x = self.mlp_head(x)
         
         if loc_embedding>0:
@@ -494,6 +525,7 @@ class GraphTransformer(nn.Module):
             y=self.projector[loc_embedding:](x)
         else:
             y=self.projector(x)
+
         return x, y
 
 
@@ -654,7 +686,6 @@ class GraphDINO(nn.Module):
         node_feat = torch.cat([node_feat1, node_feat2], dim=0)
         adj = torch.cat([adj1, adj2], dim=0)
         lapl = torch.cat([lapl1, lapl2], dim=0)
-
         _, student_proj = self.student_encoder(node_feat, adj, lapl, loc_embedding)
         student_proj1, student_proj2 = torch.split(student_proj, batch_size, dim=0)
 
@@ -693,9 +724,8 @@ def create_model(config):
                  attention_scores=config['model']['attention_scores'],
                  value_aggregation=config['model']['value_aggregation'],
                  rescon=config['model']['rescon'],
-                 batch_norm=config['model']['batch_norm'],
+                 norm=config['model']['norm'],
                  num_proj_layers=config['model']['num_proj_layers'],
-                 loc_embedding=config['testing']['loc_embedding'],
                  loss_function=config['model']['loss_function'],
                  k=config['model']['curvature'],
                  )

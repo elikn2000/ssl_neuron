@@ -338,8 +338,12 @@ class PVManifoldMLR(nn.Module):
 
     def reset_parameters(self):
         # Initialization
-        nn.init.normal_(self.z, mean=0.0, std=1/self.d)#nn.init.normal_(self.z, mean=0.0, std=1e-2)
-        nn.init.uniform_(self.r, a=-1/self.d, b=1/self.d)#nn.init.uniform_(self.r, a=-1e-3, b=1e-3)
+        nn.init.uniform_(self.z, a=-1/np.sqrt(self.d), b=1/np.sqrt(self.d))
+        nn.init.uniform_(self.r, a=-1/np.sqrt(self.d), b=1/np.sqrt(self.d))
+        
+        #nn.init.normal_(self.z, mean=0.0, std=1e-2)
+        
+        #nn.init.normal_(self.r, mean=1, std=0.25)#nn.init.uniform_(self.r, a=-1e-3, b=1e-3)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -390,7 +394,7 @@ class PVManifoldMLR(nn.Module):
         factor_C = self.sqrt_neg_k / z_norm.t() # [1, K]
         
         argument = factor_C * (term_A - term_B)
-        argument = torch.clamp(argument, -1e6, 1e6)
+        #argument = torch.clamp(argument, -1e6, 1e6)
         
         # 4. Final Scale: ||z|| / sqrt(-K)
         scale = z_norm.t() / self.sqrt_neg_k
@@ -598,6 +602,8 @@ class PVFC_2(nn.Module):
     def __init__(self, k, in_features: int, out_features: int, 
                  use_bias: bool = True, act: str = 'none'):
         super().__init__()
+        self.in_feat=in_features
+        self.out_feat=out_features
         self.k=k
         self.neg_k = -self.k                    # -K (positive value, equivalent to c)
         self.s = 1.0 / math.sqrt(self.neg_k)    # s = 1/sqrt(-K)
@@ -606,29 +612,43 @@ class PVFC_2(nn.Module):
         # 2. Bias setup
         self.use_bias = use_bias
         self.bias = nn.Parameter(torch.zeros(out_features)) if use_bias else None
-        self.weight=nn.Linear(in_features=in_features, out_features=out_features, bias=False)
+        self.linear=nn.Linear(in_features=in_features, out_features=out_features, bias=True)
 
         # 3. Inner activation (applied to the distance v_k)
         self.act = act.lower() if isinstance(act, str) else 'none'
-
-    def _activate(self, v: torch.Tensor) -> torch.Tensor:
-        """Apply non-linearity to the signed distances."""
-        if self.act== 'gelu':
-            return _pv_expmap0(F.gelu(_pv_logmap0(v,self.s, _eps(v))),self.s, _eps(v))
-        if self.act == 'relu':
-            return  _pv_expmap0(F.relu(_pv_logmap0(v,self.s, _eps(v))),self.s, _eps(v))
-        if self.act == 'tanh':
-            return  _pv_expmap0(torch.tanh(_pv_logmap0(v,self.s, _eps(v))),self.s, _eps(v))
-        if self.act == 'softplus':
-            return  _pv_expmap0(F.softplus(_pv_logmap0(v,self.s, _eps(v)), beta=1, threshold=20.),self.s, _eps(v))
-        return v
-
+        self.reset_parameters()
+    def reset_parameters(self):
+        nn.init.normal_(self.linear.weight, mean=0, std=1/np.sqrt(self.out_feat))
+        nn.init.uniform_(self.linear.bias, a=-1/np.sqrt(self.out_feat), b=1/np.sqrt(self.out_feat))
+        
+        
+    # def _activate(self, v: torch.Tensor) -> torch.Tensor:
+    #     """Apply non-linearity to the signed distances."""
+    #     if self.act== 'gelu':
+    #         return _pv_expmap0(F.gelu(_pv_logmap0(v,self.s, _eps(v))),self.s, _eps(v))
+    #     if self.act == 'relu':
+    #         return  _pv_expmap0(F.relu(_pv_logmap0(v,self.s, _eps(v))),self.s, _eps(v))
+    #     if self.act == 'tanh':
+    #         return  _pv_expmap0(torch.tanh(_pv_logmap0(v,self.s, _eps(v))),self.s, _eps(v))
+    #     if self.act == 'softplus':
+    #         return  _pv_expmap0(F.softplus(_pv_logmap0(v,self.s, _eps(v)), beta=1, threshold=20.),self.s, _eps(v))
+    #     return v
+    def _activate_v(self, v: torch.Tensor) -> torch.Tensor:
+            """Apply non-linearity to the signed distances."""
+            if self.act== 'gelu':
+                return F.gelu(v)
+            if self.act == 'relu':
+                return F.relu(v)
+            if self.act == 'tanh':
+                return torch.tanh(v)
+            if self.act == 'softplus':
+                return F.softplus(v, beta=1, threshold=20.)
+            return v
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x=_pv_logmap0(x,self.s, _eps(x))
-        x=_pv_expmap0(self.weight(x),self.s, _eps(x))
+        x=_pv_expmap0(self._activate_v(self.linear(x)),self.s, _eps(x))
         if self.use_bias:
-            x=_pv_gyro_add(self.bias.unsqueeze(0), x, self.k, self.neg_k, TINY)
-        x=self._activate(x)
+            x=_pv_gyro_add(x, self.bias.unsqueeze(0), self.k, self.neg_k, TINY)
         
             
         return x
@@ -642,22 +662,23 @@ class PVMLR_2(nn.Module):
     """
     def __init__(self, k, in_features: int, num_classes: int):
         super().__init__()
+        self.in_feat=in_features
         self.k=k
         self.neg_k = -self.k                    # -K (positive value, equivalent to c)
         self.s = 1.0 / math.sqrt(self.neg_k)    # s = 1/sqrt(-K)
         self.sqrt_neg_k = math.sqrt(self.neg_k) # sqrt(-K)
         # 1. Linear-like transformation (calculates v_k)
         # 2. Bias setup
-        self.bias = nn.Parameter(torch.zeros(num_classes))
-        self.weight=nn.Linear(in_features=in_features, out_features=num_classes, bias=False)
-
-        # 3. Inner activation (applied to the distance v_k)
-       
+        self.linear=nn.Linear(in_features=in_features, out_features=num_classes, bias=True)
+        self.reset_paramters()
+    def reset_paramters(self):
+        nn.init.normal_(self.linear.weight, mean=0, std=1/np.sqrt(self.in_feat))
+        nn.init.uniform_(self.linear.bias, a=-1/np.sqrt(self.in_feat), b=1/np.sqrt(self.in_feat))
+        
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x=_pv_logmap0(x,self.s, _eps(x))
-        x=_pv_expmap0(self.weight(x),self.s, _eps(x))
-        x=_pv_gyro_add(self.bias.unsqueeze(0), x, self.k, self.neg_k, TINY)
+        x=self.linear(x)
         
             
         return x
@@ -679,25 +700,58 @@ class PVBatchNormTrafo(nn.Module):
 
     def forward(self,x):
         B, N, _= x.shape
+
         x=x.permute(1,0,2) #[N, B, d]
        
+        # if self.training:
+        #     # Fréchet mean approximation via Lorentz midpoint
+        #     mean= self.manifold.Lorentz_midpoint(x) #[N,d]
+
+        #     if self.normalize_variance:
+        #         var = (self.manifold.dist(x, mean.unsqueeze(1)) ** 2).mean(dim=-1) # [N]
+        #         div_factor = torch.sqrt(var + TINY)     #[N]
+        #     else:
+        #         var = None
+        #         div_factor = 1.0
+        #     centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(mean)).unsqueeze(1), x) #[N,B,d]
+        #     scale = self.gamma.unsqueeze(0) / div_factor #[1,1]
+        #     if self.clamp_scale and self.normalize_variance:
+        #         scale = torch.clamp(scale, min=0.5, max=2.0)
+        #     scaled_x = self.manifold.gyro_scalar_mul(scale.unsqueeze(1), centered_x)
+        #    
         if self.training:
-            # Fréchet mean approximation via Lorentz midpoint
-            mean= self.manifold.Lorentz_midpoint(x) #[N,d]
+            mean = self.manifold.Lorentz_midpoint(x)  # [N, dim]
+
+            centered_x = self.manifold.gyro_add(
+                self.manifold.gyro_neg(mean).unsqueeze(1),
+                x
+            )  # [N, B, dim]
 
             if self.normalize_variance:
-                var = (self.manifold.dist(x, mean.unsqueeze(1)) ** 2).mean(dim=-1) # [N]
-                div_factor = torch.sqrt(var + TINY)     #[N]
+                dist_sq = self.manifold.dist(
+                    x, mean.unsqueeze(1)
+                ).pow(2).squeeze(-1) # [N, B]
+                
+                var = dist_sq.mean(dim=1)  # [N]
+                
+                div_factor = torch.sqrt(var + TINY)  # [N]
             else:
                 var = None
-                div_factor = 1.0
-            centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(mean)).unsqueeze(1), x) #[N,B,d]
-            scale = self.gamma.unsqueeze(0) / div_factor #[1,1]
+                div_factor = torch.ones(
+                    N, device=x.device, dtype=x.dtype
+                )
+
+            scale = self.gamma / div_factor  # [N]
+
             if self.clamp_scale and self.normalize_variance:
                 scale = torch.clamp(scale, min=0.5, max=2.0)
-            scaled_x = self.manifold.gyro_scalar_mul(scale.unsqueeze(1), centered_x)
+
+            scaled_x = self.manifold.gyro_scalar_mul(
+                scale.view(N, 1, 1),
+                centered_x
+            )
             with torch.no_grad():
-               
+                
                 self.running_mean.copy_(
                     self.manifold.geodesic_mid(self.running_mean, mean.detach(), alpha=self.momentum)
                 )
@@ -706,20 +760,31 @@ class PVBatchNormTrafo(nn.Module):
                         (1.0 - self.momentum) * self.running_var
                         + self.momentum * var.detach()
                     )
-        else:
-            centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(self.running_mean)).unsqueeze(1), x) #[N,B,d]
 
+
+
+        else:
+            
+            centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(self.running_mean)).unsqueeze(1), x) #[N,B,d]
+        
             div_factor = (
                 torch.sqrt(self.running_var + TINY)
-                if self.normalize_variance else 1.0
+                if self.normalize_variance
+                else torch.ones(
+                    N, device=x.device, dtype=x.dtype
+                )
             )
-            scale = self.gamma.unsqueeze(0) / div_factor
+
+            scale = self.gamma / div_factor  # [N]
+
             if self.clamp_scale and self.normalize_variance:
                 scale = torch.clamp(scale, min=0.5, max=2.0)
-            scaled_x = self.manifold.gyro_scalar_mul(scale.unsqueeze(1), centered_x)
 
+            scaled_x = self.manifold.gyro_scalar_mul(
+                scale.view(N, 1, 1),
+                centered_x
+            )
         final_x=self.manifold.gyro_add((self.beta.unsqueeze(0)).unsqueeze(0),scaled_x)
-
         return final_x.permute(1,0,2)                  
 
 
@@ -734,25 +799,24 @@ class PVBatchNorm(nn.Module):
         self.normalize_variance=normalize_variance
         self.clamp_scale=clamp_scale 
         self.beta=nn.Parameter(torch.zeros(dim))
-        self.gamma=nn.Parameter(torch.ones(1))
+        self.gamma=nn.Parameter(torch.tensor(1.0))
         self.register_buffer('running_mean', torch.zeros(dim))
-        self.register_buffer('running_var', torch.ones(1))
+        self.register_buffer('running_var', torch.tensor(1.0))
 
     def forward(self,x):
-        #[B, d]
        
         if self.training:
             # Fréchet mean approximation via Lorentz midpoint
-            mean= self.manifold.Lorentz_midpoint(x) #[N,d]
+            mean= self.manifold.Lorentz_midpoint(x) #[d]
 
             if self.normalize_variance:
-                var = (self.manifold.dist(x, mean.unsqueeze(1)) ** 2).mean(dim=-1) # 
+                var = ((self.manifold.dist(x, mean.unsqueeze(0)) ** 2).squeeze(-1)).mean() # 
                 div_factor = torch.sqrt(var + TINY)     #
             else:
                 var = None
                 div_factor = 1.0
             centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(mean)).unsqueeze(0), x) #[B,d]
-            scale = self.gamma.unsqueeze(0) / div_factor #[1,1]
+            scale = self.gamma.unsqueeze(0)/ div_factor #[1,1]
             if self.clamp_scale and self.normalize_variance:
                 scale = torch.clamp(scale, min=0.5, max=2.0)
             scaled_x = self.manifold.gyro_scalar_mul(scale, centered_x)
@@ -781,3 +845,10 @@ class PVBatchNorm(nn.Module):
         final_x=self.manifold.gyro_add(self.beta.unsqueeze(0),scaled_x)
 
         return final_x
+
+def init_two_gaussians(weight, mean=1, std=0.1, p=0.5):
+    with torch.no_grad():
+        mask = torch.rand_like(weight) < p
+
+        weight[mask] = -mean + std * torch.randn_like(weight[mask])
+        weight[~mask] = mean + std * torch.randn_like(weight[~mask])

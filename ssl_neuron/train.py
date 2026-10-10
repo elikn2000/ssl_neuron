@@ -46,7 +46,8 @@ class Trainer(object):
         self.early_stopping_enabled=config['trainer']['early_stopping']['enabled']
         self.max_lr_decays=config['trainer']['early_stopping']['max_lr_decays']
         self.best_val_acc=0
-       
+        self.val_acc=0
+        self.best_val_loss=1000
       
     def set_lr(self): 
         if self.curr_iter < len(self.lr_warmup):
@@ -113,11 +114,12 @@ class Trainer(object):
             teacher_logits.update(teacher_logits_avg_avg.detach(), n)
             self.curr_iter += 1   
         #print('Epoch {} | Loss {:.4f}'.format(epoch, losses.avg))
-        wandb.log({'loss_train': losses.avg})
-        wandb.log({'teacher_logits_avgnorm': torch.norm(teacher_logits.avg, dim=-1)})
-        wandb.log({'max_norm': max_val})
-        wandb.log({'lr': self.lr})
-        wandb.log({'epoch': epoch})
+        wandb.log({
+        "loss_train": losses.avg,
+        "teacher_logits_avgnorm": torch.norm(teacher_logits.avg, dim=-1).mean().item(),
+        "max_norm": max_val,
+        "lr": self.lr,
+        }, step=epoch)
         self.model.eval()
         if self.validation_loss:
             val_losses = AverageMeter()
@@ -131,21 +133,29 @@ class Trainer(object):
 
                     loss, _, _ = self.model(f1, f2, a1, a2, l1, l2, 0)
                     val_losses.update(loss.detach(), n)
+               
+            wandb.log({'loss_val': val_losses.avg}, step=epoch)
+            if self.classification_every==0:
+                if val_losses.avg<self.best_val_acc:
+                    self.best_val_acc=val_losses.avg
+                    self._save_best_model()
 
-            wandb.log({'loss_val': val_losses.avg})
         if self.lr_scheduler is not None:
             self.lr_scheduler.step(val_losses.avg)
-        wandb.log({'lr': self.optimizer.param_groups[0]['lr']})
+        wandb.log({'lr': self.optimizer.param_groups[0]['lr']}, step=epoch)
 
         if (self.classification_every > 0 and epoch % self.classification_every == 0):
-            val_acc=run_cell_type_eval(self.model, self.train_loader.dataset, self.val_loader.dataset, self.model_name, self.device,  method=self.config['testing']['Classifier'], num_hidden=self.config['testing']['num_hidden'], dim_hidden=self.config['testing']['dim_hidden'], embedding=self.config['testing']['embedding'], save_embedding_label=False, to_wandb=True, save_model=False, save_confusion_matrix=False, loc_embedding=0, k=self.config['model']['curvature'])
+            try:
+                self.val_acc=run_cell_type_eval(self.model, self.train_loader.dataset, self.val_loader.dataset, self.model_name, self.device,  method=self.config['testing']['Classifier'], num_hidden=self.config['testing']['num_hidden'], dim_hidden=self.config['testing']['dim_hidden'], embedding=self.config['testing']['embedding'], save_embedding_label=False, to_wandb=True, save_model=False, save_confusion_matrix=False, loc_embedding=0, k=self.config['model']['curvature'])
+            except Exception:
+                pass
         # elif self.curr_iter >= self.max_iter and self.config['testing']['final_testing']:
         #     val_acc=run_cell_type_eval(self.model, self.train_loader.dataset, self.val_loader.dataset, self.model_name, self.device,  method=self.config['testing']['Classifier'], num_hidden=self.config['testing']['num_hidden'], dim_hidden=self.config['testing']['dim_hidden'], embedding=self.config['testing']['embedding'], save_embedding_label=self.config['testing']['save_embedding_label'], to_wandb=self.config['testing']['to_wandb'], save_model=self.config['testing']['save_model'], save_confusion_matrix=self.config['testing']['save_confusion_matrix'], loc_embedding=0, k=self.config['model']['curvature'])
             
-            if val_acc > self.best_val_acc:
+            if self.val_acc > self.best_val_acc:
 
             # Improvement
-                self.best_val_acc = val_acc
+                self.best_val_acc = self.val_acc
 
             # Save complete training state
             

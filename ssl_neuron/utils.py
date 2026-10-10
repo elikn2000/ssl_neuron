@@ -111,9 +111,12 @@ def rotate_graph(pos_matrix, axis=None):
         rotation_matrix[2, 2] = 1
         rotation_matrix[2, 0] = 0
         rotation_matrix[2, 1] = 0
-
+    elif axis=='random':
+        pass
+        
     rot_pos_matrix = pos_matrix @ rotation_matrix
     return rot_pos_matrix
+
 
 
 def jitter_node_pos(node_positions, scale=1):
@@ -158,7 +161,13 @@ def neighbors_to_adjacency_torch(neighbors, not_deleted):
 
     return new_adj_matrix
 
-
+def neighbors_to_edges(neighbors):
+    edges=[]
+    for i in neighbors.keys():
+        for j in neighbors[i]:
+            if i<j: 
+                edges.append((i,j))
+    return edges
 def neighbors_to_adjacency(neighbors, not_deleted):
     """ 
     Create adjacency matrix from list of non-empty neighbors. 
