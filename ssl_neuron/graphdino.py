@@ -49,7 +49,7 @@ class GraphAttention(nn.Module):
     def fused_mul_add(a, b, c, d):
         return (a * b) + (c * d)
 
-    def forward(self, x, adj):
+    def forward(self, x, adj, node_mask=None):
         
         B, N, C = x.shape # (batch x num_nodes x feat_dim) isn't it more like (batch x num_nodes x dim)?
         
@@ -67,6 +67,8 @@ class GraphAttention(nn.Module):
 
         # Compute trade-off between local and global attention.
         attn = self.fused_mul_add(gamma[:, :, :, 0:1], attn, gamma[:, :, :, 1:2], adj)
+        if node_mask is not None:
+            attn = attn.masked_fill(~node_mask[:, None, None, :], torch.finfo(attn.dtype).min)
         
         attn = attn.softmax(dim=-1)
         
@@ -129,7 +131,7 @@ class HyperbolicGraphAttention(nn.Module):
     def fused_mul_add(a, b, c, d):
         return (a * b) + (c * d)
 
-    def forward(self, x, adj):
+    def forward(self, x, adj, node_mask=None):
         
         B, N, C = x.shape # (batch x num_nodes x feat_dim) isn't it more like (batch x num_nodes x dim)?
         
@@ -161,6 +163,8 @@ class HyperbolicGraphAttention(nn.Module):
 
         # Compute trade-off between local and global attention.
         attn = self.fused_mul_add(gamma[:, :, :, 0:1], attn, gamma[:, :, :, 1:2], adj)
+        if node_mask is not None:
+            attn = attn.masked_fill(~node_mask[:, None, None, :], torch.finfo(attn.dtype).min)
         
         attn = attn.softmax(dim=-1)
 
@@ -225,16 +229,16 @@ class AttentionBlock(nn.Module):
             pass    
         else:
             raise ValueError(f"Unsupported residual connection method '{self.rescon}'. Valid options are: ['weighted_standard', 'standard']")
-    def forward(self, x, a):
+    def forward(self, x, a, node_mask=None):
         if self.rescon== 'standard':
             x = self.norm1(x)
-            x = x + self.attn(x, a)
+            x = x + self.attn(x, a, node_mask)
             x = self.norm2(x)
             x = x + self.mlp(x)
         elif self.rescon== 'weighted_standard':
             residual=x
             x=self.norm1(x)
-            x=self.delta*(residual+self.res_scale_att*self.attn(x,a))
+            x=self.delta*(residual+self.res_scale_att*self.attn(x,a,node_mask))
             residual=x
             x=self.norm2(x)
             x=self.delta*(residual+self.res_scale_mlp*self.mlp(x))
@@ -255,7 +259,7 @@ class HyperbolicAttentionBlock(nn.Module):
                  attention_scores: str = 'squaredist',
                  value_aggregation: str = 'standard',
                  norm: str = "layer",
-                 n_nodes: int =1000,
+                 n_nodes: int =201,
                  rescon: str = 'weighted_geodesic_midpoint'
                  ) -> nn.Module:
         super().__init__()
@@ -290,8 +294,8 @@ class HyperbolicAttentionBlock(nn.Module):
         else: 
             raise ValueError(f"Unsupported residual connection method '{self.rescon}'. Valid options are: ['weighted_geodesic_midpoint', 'weighted_gyroaddition', 'weighted_standard', 'geodesic_midpoint', 'gyroaddition', 'standard']")
         if norm == "batch":
-            self.norm1 = PVBatchNormTrafo(k=k, N=201, dim=dim, normalize_variance=True)
-            self.norm2= PVBatchNormTrafo(k=k, N=201, dim=dim, normalize_variance=True)
+            self.norm1 = PVBatchNormTrafo(k=k, N=n_nodes, dim=dim, normalize_variance=True)
+            self.norm2= PVBatchNormTrafo(k=k, N=n_nodes, dim=dim, normalize_variance=True)
         elif norm == "layer":
             self.norm1 = PV_layer_norm(k=k, dimension=dim)
             self.norm2 = PV_layer_norm(k=k, dimension=dim)
@@ -302,27 +306,32 @@ class HyperbolicAttentionBlock(nn.Module):
         self.attn = HyperbolicGraphAttention(k=k, dim=dim, num_heads=num_heads, bias=bias, use_exp=use_exp, hyperbolic_linear=hyperbolic_linear, attention_scores=attention_scores, value_aggregation=value_aggregation)
         
 
-    def forward(self, x, a):
+    def forward(self, x, a, node_mask=None):
+        def normalize(norm, values):
+            if isinstance(norm, PVBatchNormTrafo):
+                return norm(values, node_mask=node_mask)
+            return norm(values)
+
         if (self.rescon== 'weighted_geodesic_midpoint' or self.rescon== 'geodesic_midpoint'):
             residual = x
-            x = self.norm1(x)
-            x =  self.manifold.geodesic_mid(residual, self.attn(x, a), alpha=torch.sigmoid(self.res_scale_att))
+            x = normalize(self.norm1, x)
+            x =  self.manifold.geodesic_mid(residual, self.attn(x, a, node_mask), alpha=torch.sigmoid(self.res_scale_att))
             x=self.manifold.gyro_scalar_mul( self.delta, x)
             residual = x
-            x = self.norm2(x)
+            x = normalize(self.norm2, x)
             x = self.manifold.geodesic_mid(residual , self.mlp(x), alpha=torch.sigmoid(self.res_scale_mlp))
             x=self.manifold.gyro_scalar_mul(self.delta, x)
         elif (self.rescon == 'weighted_gyroaddition' or self.rescon=='gyroaddition'):
             residual= x
 
-            x=self.norm1(x)
+            x=normalize(self.norm1,x)
             
-            x=self.manifold.gyro_add(residual,self.manifold.gyro_scalar_mul(self.res_scale_att, self.attn(x, a)) )
+            x=self.manifold.gyro_add(residual,self.manifold.gyro_scalar_mul(self.res_scale_att, self.attn(x, a, node_mask)) )
                
             x=self.manifold.gyro_scalar_mul(self.delta, x)
             
             residual=x
-            x=self.norm2(x)
+            x=normalize(self.norm2,x)
             
             x=self.manifold.gyro_add(residual, self.manifold.gyro_scalar_mul(self.res_scale_mlp,self.mlp(x)))
             
@@ -330,10 +339,10 @@ class HyperbolicAttentionBlock(nn.Module):
     
         elif (self.rescon=='weighted_standard' or self.rescon== 'standard'):
             residual=x
-            x= self.norm1(x)
-            x=self.delta*(self.res_scale_att*self.attn(x,a)+residual)
+            x=normalize(self.norm1,x)
+            x=self.delta*(self.res_scale_att*self.attn(x,a,node_mask)+residual)
             residual=x
-            x=self.norm2(x)
+            x=normalize(self.norm2,x)
             x=self.delta*(self.res_scale_mlp*self.mlp(x)+residual)
         else:
             raise ValueError(f"Unsupported residual connection method '{self.rescon}'. Valid options are: ['weighted_geodesic_midpoint', 'weighted_gyroaddition']")
@@ -344,6 +353,7 @@ class GraphTransformer(nn.Module):
     def __init__(self,
                  n_nodes: int = 1000,
                  dim: int = 32,
+                 emb_dim: int=32,
                  hyp_depth: int = 0,
                  euc_depth: int = 5,
                  num_heads: int = 8,
@@ -377,7 +387,7 @@ class GraphTransformer(nn.Module):
         self.k=k
         self.blocks = nn.Sequential(*[
             AttentionBlock( dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio, use_exp=use_exp, rescon=rescon)
-            for i in range(euc_depth)], *[HyperbolicAttentionBlock(k=self.k, dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio, use_exp=use_exp, hyperbolic_linear=hyperbolic_linear, attention_scores=attention_scores, value_aggregation=value_aggregation, rescon=rescon, norm=norm)
+            for i in range(euc_depth)], *[HyperbolicAttentionBlock(k=self.k, dim=dim, num_heads=num_heads, mlp_ratio=mlp_ratio, use_exp=use_exp, hyperbolic_linear=hyperbolic_linear, attention_scores=attention_scores, value_aggregation=value_aggregation, rescon=rescon, norm=norm, n_nodes=n_nodes + 1)
             for i in range(hyp_depth)])
 
 
@@ -385,30 +395,30 @@ class GraphTransformer(nn.Module):
             if norm == "batch":
                 self.mlp_head = nn.Sequential(
                                 PVBatchNorm(k=self.k,dim=dim, normalize_variance=True),
-                                self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
+                                self.hyperbolic_linear(in_features=dim, out_features=emb_dim, k=self.k, use_bias=True)
                                 )
             elif norm == "layer":
                 # self.mlp_head = nn.Sequential(
                 #  PV_layer_norm(k=self.k, dimension=dim),
                 # self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
                 # )
-                self.mlp_head=self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True, act='None' )        
+                self.mlp_head=self.hyperbolic_linear(in_features=dim, out_features=emb_dim, k=self.k, use_bias=True, act='None' )        
             else:
                 self.mlp_head = nn.Sequential(
                                 nn.Identity(),
-                                self.hyperbolic_linear(in_features=dim, out_features=dim, k=self.k, use_bias=True)
+                                self.hyperbolic_linear(in_features=dim, out_features=emb_dim, k=self.k, use_bias=True)
                                 )
         else:
             self.mlp_head = nn.Sequential(
                 nn.LayerNorm(dim),
-                nn.Linear(dim, dim)
+                nn.Linear(dim, emb_dim)
             )
         if hyperbolic_Projection is True:
             projector_layers=[]
             if num_proj_layers==0:
-                proj_dim=dim
+                proj_dim=emb_dim
             else:
-                projector_layers.append(self.hyperbolic_linear(in_features=dim,  out_features=proj_dim, k=self.k, use_bias=True, act='gelu'))
+                projector_layers.append(self.hyperbolic_linear(in_features=emb_dim,  out_features=proj_dim, k=self.k, use_bias=True, act='gelu'))
                 for _ in range(num_proj_layers-1):
                     projector_layers.append(self.hyperbolic_linear(in_features=proj_dim,  out_features=proj_dim, k=self.k, use_bias=True, act='gelu'))
             if norm == "batch":
@@ -432,9 +442,9 @@ class GraphTransformer(nn.Module):
         else:
             projector_layers=[]
             if num_proj_layers==0:
-                proj_dim=dim
+                proj_dim=emb_dim
             else:
-                projector_layers.append(nn.Linear(dim, proj_dim))
+                projector_layers.append(nn.Linear(emb_dim, proj_dim))
                 projector_layers.append(nn.GELU())
                 for _ in range(num_proj_layers-1):
                     projector_layers.append(nn.Linear(proj_dim, proj_dim))
@@ -461,8 +471,12 @@ class GraphTransformer(nn.Module):
             )
         self.pos_weight=nn.Parameter(torch.tensor(1.0))
         self.feat_weight=nn.Parameter(torch.tensor(1.0))
-    def forward(self, node_feat, adj, lapl, loc_embedding):
+    def forward(self, node_feat, adj, lapl, loc_embedding, node_mask=None):
         B, N, _ = node_feat.shape
+        if node_mask is not None and node_mask.shape != (B, N):
+            raise ValueError(
+                f"node_mask must have shape {(B, N)}, got {tuple(node_mask.shape)}"
+            )
 
         if self.hyperbolic_pos:
             # Compute initial node embedding.
@@ -513,8 +527,15 @@ class GraphTransformer(nn.Module):
         
         
 
+        if node_mask is not None:
+            node_mask = node_mask.to(device=x.device, dtype=torch.bool)
+            node_mask = torch.cat(
+                (torch.ones((B, 1), dtype=torch.bool, device=x.device), node_mask),
+                dim=1,
+            )
+
         for block in self.blocks:
-            x = block(x, adj_cls)
+            x = block(x, adj_cls, node_mask)
             
         x = x[:, 0]
         
@@ -679,18 +700,49 @@ class GraphDINO(nn.Module):
         new_teacher_centers = self.teacher_centering_ema_updater.update_average(self.teacher_centers, self.previous_centers)
         self.teacher_centers.copy_(new_teacher_centers)
 
-    def forward(self, node_feat1, node_feat2, adj1, adj2, lapl1, lapl2, loc_embedding):
+    def forward(
+        self,
+        node_feat1,
+        node_feat2,
+        adj1,
+        adj2,
+        lapl1,
+        lapl2,
+        loc_embedding,
+        node_mask1=None,
+        node_mask2=None,
+    ):
         batch_size = node_feat1.shape[0]
+        if (node_mask1 is None) != (node_mask2 is None):
+            raise ValueError("node_mask1 and node_mask2 must be provided together.")
 
         # Concatenate the two views to compute embeddings as one batch.
         node_feat = torch.cat([node_feat1, node_feat2], dim=0)
         adj = torch.cat([adj1, adj2], dim=0)
         lapl = torch.cat([lapl1, lapl2], dim=0)
-        _, student_proj = self.student_encoder(node_feat, adj, lapl, loc_embedding)
+        node_mask = (
+            torch.cat([node_mask1, node_mask2], dim=0)
+            if node_mask1 is not None
+            else None
+        )
+
+        if node_mask is None:
+            _, student_proj = self.student_encoder(node_feat, adj, lapl, loc_embedding)
+        else:
+            _, student_proj = self.student_encoder(
+                node_feat, adj, lapl, loc_embedding, node_mask=node_mask
+            )
         student_proj1, student_proj2 = torch.split(student_proj, batch_size, dim=0)
 
         with torch.no_grad():
-            teacher_logits, teacher_proj = self.teacher_encoder(node_feat, adj, lapl, loc_embedding)
+            if node_mask is None:
+                teacher_logits, teacher_proj = self.teacher_encoder(
+                    node_feat, adj, lapl, loc_embedding
+                )
+            else:
+                teacher_logits, teacher_proj = self.teacher_encoder(
+                    node_feat, adj, lapl, loc_embedding, node_mask=node_mask
+                )
             teacher_proj1, teacher_proj2 = torch.split(teacher_proj, batch_size, dim=0)
         
         teacher_logits_avg = teacher_proj.mean(dim = 0)
@@ -711,6 +763,7 @@ def create_model(config):
     # Create encoder.
     transformer = GraphTransformer(n_nodes=config['data']['n_nodes'],
                  dim=config['model']['dim'], 
+                 emb_dim=config['model']['emb_dim'],
                  hyp_depth=config['model']['hyp_depth'], 
                  euc_depth=config['model']['euc_depth'],
                  num_heads=config['model']['n_head'],

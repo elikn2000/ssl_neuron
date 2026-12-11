@@ -11,6 +11,10 @@ import torch.nn.functional as F
 import numpy as np
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
+from geomstats.geometry.hyperboloid import Hyperboloid
+from geomstats.learning.frechet_mean import FrechetMean
+
+
 TINY = 1e-15
 EPS = {torch.float32: 1e-6, torch.float64: 1e-12}
 def _eps(x: torch.Tensor) -> float: return EPS.get(x.dtype, 1e-12)
@@ -180,6 +184,11 @@ def PV_to_Poincare(embedding,K):
     norm_sq = torch.norm(embedding, dim=-1)**2
     beta=1/torch.sqrt(1-K*norm_sq)
     return (np.sqrt(abs(K)) * beta / (1 + beta)).unsqueeze(-1) * embedding
+    
+def Poincare_to_PV(embedding,K):
+    norm_sq = torch.norm(embedding, dim=-1)**2
+    gamma=1/torch.sqrt(1+K*norm_sq)
+    return 2*(gamma**2).unsqueeze(-1) * embedding
 class PV_layer_norm(nn.Module):
 
     def __init__(self, k: float, dimension: int):
@@ -698,10 +707,22 @@ class PVBatchNormTrafo(nn.Module):
         self.register_buffer('running_mean', torch.zeros((N,dim)))
         self.register_buffer('running_var', torch.ones(N))
 
-    def forward(self,x):
+    def forward(self,x,node_mask=None):
         B, N, _= x.shape
+        if N > self.running_mean.shape[0]:
+            raise ValueError(
+                f"Sequence length {N} exceeds the configured maximum "
+                f"{self.running_mean.shape[0]}."
+            )
+        running_mean = self.running_mean[:N]
+        running_var = self.running_var[:N]
 
         x=x.permute(1,0,2) #[N, B, d]
+        weights = (
+            node_mask.transpose(0, 1).to(device=x.device, dtype=x.dtype)
+            if node_mask is not None
+            else None
+        )
        
         # if self.training:
         #     # Fréchet mean approximation via Lorentz midpoint
@@ -720,7 +741,11 @@ class PVBatchNormTrafo(nn.Module):
         #     scaled_x = self.manifold.gyro_scalar_mul(scale.unsqueeze(1), centered_x)
         #    
         if self.training:
-            mean = self.manifold.Lorentz_midpoint(x)  # [N, dim]
+            mean = (
+                self.manifold.Lorentz_midpoint(x, weights=weights.unsqueeze(1)).squeeze(1)
+                if weights is not None
+                else self.manifold.Lorentz_midpoint(x)
+            )  # [N, dim]
 
             centered_x = self.manifold.gyro_add(
                 self.manifold.gyro_neg(mean).unsqueeze(1),
@@ -732,7 +757,10 @@ class PVBatchNormTrafo(nn.Module):
                     x, mean.unsqueeze(1)
                 ).pow(2).squeeze(-1) # [N, B]
                 
-                var = dist_sq.mean(dim=1)  # [N]
+                if weights is None:
+                    var = dist_sq.mean(dim=1)  # [N]
+                else:
+                    var = (dist_sq * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1)
                 
                 div_factor = torch.sqrt(var + TINY)  # [N]
             else:
@@ -752,12 +780,12 @@ class PVBatchNormTrafo(nn.Module):
             )
             with torch.no_grad():
                 
-                self.running_mean.copy_(
-                    self.manifold.geodesic_mid(self.running_mean, mean.detach(), alpha=self.momentum)
+                self.running_mean[:N].copy_(
+                    self.manifold.geodesic_mid(running_mean, mean.detach(), alpha=self.momentum)
                 )
                 if self.normalize_variance and var is not None:
-                    self.running_var.copy_(
-                        (1.0 - self.momentum) * self.running_var
+                    self.running_var[:N].copy_(
+                        (1.0 - self.momentum) * running_var
                         + self.momentum * var.detach()
                     )
 
@@ -765,10 +793,10 @@ class PVBatchNormTrafo(nn.Module):
 
         else:
             
-            centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(self.running_mean)).unsqueeze(1), x) #[N,B,d]
+            centered_x=self.manifold.gyro_add((self.manifold.gyro_neg(running_mean)).unsqueeze(1), x) #[N,B,d]
         
             div_factor = (
-                torch.sqrt(self.running_var + TINY)
+                torch.sqrt(running_var + TINY)
                 if self.normalize_variance
                 else torch.ones(
                     N, device=x.device, dtype=x.dtype
@@ -852,3 +880,18 @@ def init_two_gaussians(weight, mean=1, std=0.1, p=0.5):
 
         weight[mask] = -mean + std * torch.randn_like(weight[mask])
         weight[~mask] = mean + std * torch.randn_like(weight[~mask])
+
+def frechet_mean(points, k):
+    
+    space = Hyperboloid(dim=points.shape[-1])
+
+    # X has shape (n_samples, 3) and lies on the
+    # radius-r hyperboloid.
+    points_unit = points *np.sqrt(-k)
+    time_coords=np.sqrt(1+np.diagonal(points_unit @points_unit.transpose(-1,-2), axis1=-1, axis2=-2))
+    points_hyperboloid=np.append(np.expand_dims(time_coords,-1), points_unit, axis=-1)
+    estimator = FrechetMean(space=space, method="adaptive")
+    estimator.fit(points_hyperboloid)
+
+    fr_mean =  estimator.estimate_/np.sqrt(-k)
+    return fr_mean

@@ -10,6 +10,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 from ssl_neuron.PV_Space import PVManifoldMLR, PV_MLP_Classifier
 from ssl_neuron.utils import compute_eig_lapl_torch_batch
+from ssl_neuron.datasets import variable_length_collate
 import pandas as pd
 import pickle
 import logging 
@@ -47,13 +48,18 @@ def run_cell_type_eval(model, train_dataset, val_dataset,  name="model" , device
         for split_name, ds in [("train", train_dataset), ("val", val_dataset)]:
             loader = DataLoader(ds, batch_size=128, shuffle=False, drop_last=False,
                                 num_workers=0, 
-                                pin_memory=False)
+                                pin_memory=False, collate_fn=variable_length_collate)
             for batched_g in loader:
-                f1, _, a1, _ = [x.float().to(device, non_blocking=True) for x in batched_g]
+                f1, _, a1, _, mask1, _ = batched_g
+                f1 = f1.to(device, dtype=torch.float32, non_blocking=True)
+                a1 = a1.to(device, dtype=torch.float32, non_blocking=True)
+                mask1 = mask1.to(device, non_blocking=True)
                
                 # compute positional encoding
-                l1 = compute_eig_lapl_torch_batch(a1)
-                vector_embedding, projection = model.student_encoder(f1, a1, l1, loc_embedding)
+                l1 = compute_eig_lapl_torch_batch(a1, node_mask=mask1)
+                vector_embedding, projection = model.student_encoder(
+                    f1, a1, l1, loc_embedding, node_mask=mask1
+                )
                 # embedding has shape (batch_size, embedding_dim); extend list with
                 # per-sample embeddings so lengths match `0ds.cell_ids` later.
                 if embedding == "vector_embedding":
